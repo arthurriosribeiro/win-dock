@@ -75,14 +75,17 @@ internal object LiveGlass {
         val hash = pixels.contentHashCode()
         if (hash == lastHash) return null
         lastHash = hash
-        val small = Image.makeRaster(ImageInfo.makeN32(w, h, ColorAlphaType.OPAQUE), pixels, w * 4)
-        // Blur at the small size: cheap, and the blur hides the low resolution.
-        val blurred = Surface.makeRasterN32Premul(w, h).apply {
-            canvas.drawImage(small, 0f, 0f, Paint().apply {
-                imageFilter = ImageFilter.makeBlur(blurPx / DOWNSCALE, blurPx / DOWNSCALE, FilterTileMode.CLAMP)
-                colorFilter = ColorFilter.makeMatrix(Wallpaper.saturation(Wallpaper.VIBRANCY))
-            })
-        }.makeImageSnapshot()
+        // Release intermediate native Skia objects after each changed frame.
+        val blurred = Image.makeRaster(ImageInfo.makeN32(w, h, ColorAlphaType.OPAQUE), pixels, w * 4).use { small ->
+            Surface.makeRasterN32Premul(w, h).use { surface ->
+                Paint().use { paint ->
+                    paint.imageFilter = ImageFilter.makeBlur(blurPx / DOWNSCALE, blurPx / DOWNSCALE, FilterTileMode.CLAMP)
+                    paint.colorFilter = ColorFilter.makeMatrix(Wallpaper.saturation(Wallpaper.VIBRANCY))
+                    surface.canvas.drawImage(small, 0f, 0f, paint)
+                }
+                surface.makeImageSnapshot()
+            }
+        }
         // Kept small: the dock scales it up as it draws, smoothly, since a blurred image has no detail to lose.
         GlassBackdrop(blurred.toComposeImageBitmap(), Wallpaper.averageLuminance(blurred), "live", upscale = DOWNSCALE)
     }.getOrNull()

@@ -21,7 +21,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,8 +35,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.SystemFont
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import dev.windock.mvi.DockUiState
 import dev.windock.mvi.ShellAction
 import dev.windock.mvi.UiEvent
@@ -54,13 +63,15 @@ internal class MenuRow(
     val glyph: Char? = null,
     val bold: Boolean = false,
     val enabled: Boolean = true,
-    val run: () -> Unit,
+    val submenu: List<MenuRow>? = null,
+    val run: () -> Unit = {},
 )
 
 internal class MenuSection(val title: String?, val rows: List<MenuRow>)
 
 /** A right-click menu laid out like a Windows 11 jump list: titled sections, then the app's own actions. */
-internal class DockMenu(val sections: List<MenuSection>, val actions: List<MenuRow>)
+internal class DockMenu(val sections: List<MenuSection>, val actions: List<MenuRow>,
+                        val width: Dp = 300.dp, val rowHeight: Dp = 36.dp)
 
 private object Glyphs {
     const val PIN = '\uE718'
@@ -75,16 +86,15 @@ private object Glyphs {
     const val RESTORE = '\uE7A7'
 }
 
-/**
- * Builds the right-click menu for [itemId]: the Start button opens the native Win+X menu instead (and this
- * returns null); apps get their real jump list plus launch/pin/close; the bar gets taskbar-wide actions.
- * Reads files and extracts icons, so call it off the UI thread.
- */
+/** Builds the right-click menu off the UI thread. */
 internal fun buildContextMenu(itemId: String, state: DockUiState, apps: TaskbarApps, dispatch: (UiEvent) -> Unit): DockMenu? = when (itemId) {
-    ShellAction.START -> {
-        apps.openPowerUserMenu()
-        null
-    }
+    ShellAction.START -> powerUserMenu()
+    ShellAction.TRAY_OVERFLOW -> DockMenu(emptyList(), listOf(
+        MenuRow("Configurações rápidas") { apps.runShellAction(ShellAction.QUICK_SETTINGS) },
+        MenuRow("Notificações") { apps.runShellAction(ShellAction.NOTIFICATIONS) },
+        MenuRow("Idioma e região") { shellOpen("ms-settings:regionlanguage") },
+        MenuRow("Configurações da barra de tarefas") { shellOpen("ms-settings:taskbar") },
+    ))
     ShellAction.RECYCLE_BIN -> DockMenu(emptyList(), listOf(
         MenuRow("Abrir", glyph = Glyphs.OPEN, bold = true) { apps.runShellAction(ShellAction.RECYCLE_BIN) },
         MenuRow("Esvaziar Lixeira", glyph = Glyphs.EMPTY, enabled = state.system.recycleBinFull) { apps.emptyRecycleBin() },
@@ -100,6 +110,41 @@ internal fun buildContextMenu(itemId: String, state: DockUiState, apps: TaskbarA
         if (state.dockActive) add(MenuRow("Restaurar barra do Windows", glyph = Glyphs.RESTORE) { dispatch(UiEvent.RestoreNativeTaskbar) })
     })
     else -> appMenu(itemId, state, apps, dispatch)
+}
+
+/** Use the installed Win+X shortcuts, so the actions match this Windows installation. */
+private fun powerUserMenu(): DockMenu {
+    val folder = File(System.getenv("LOCALAPPDATA") ?: "", "Microsoft\\Windows\\WinX")
+    val names = mapOf(
+        "AppsAndFeatures" to "Aplicativos instalados", "Mobility Center" to "Centro de Mobilidade",
+        "PowerAndSleep" to "Opções de Energia", "Event Viewer" to "Visualizador de Eventos",
+        "SystemAbout" to "Sistema", "Device Manager" to "Gerenciador de Dispositivos",
+        "NetworkStatus" to "Conexões de Rede", "Disk Management" to "Gerenciamento de Disco",
+        "Computer Management" to "Gerenciamento do Computador", "Task Manager" to "Gerenciador de Tarefas",
+        "Control Panel" to "Configurações", "Windows Explorer" to "Explorador de Arquivos",
+        "Search" to "Pesquisar", "Run" to "Executar", "Desktop" to "Área de Trabalho",
+        "Windows PowerShell" to "Terminal", "Command Prompt" to "Terminal",
+    )
+    val sections = (3 downTo 1).mapNotNull { group ->
+        val shortcuts = File(folder, "Group$group").listFiles { file -> file.extension.equals("lnk", true) }
+            .orEmpty().sortedByDescending { it.name }
+            .filterNot { it.nameWithoutExtension.startsWith("01a") || it.nameWithoutExtension.startsWith("02a") }
+        val rows = shortcuts.map { file ->
+            val name = file.nameWithoutExtension.substringAfter(" - ")
+            val label = names[name] ?: name
+            MenuRow(if (name == "Command Prompt" && file.name.startsWith("02")) "$label (Administrador)" else label) {
+                shellOpen(file.absolutePath)
+            }
+        }
+        val groupRows = if (group == 1) listOf(MenuRow("Desligar ou sair", submenu = listOf(
+            MenuRow("Bloquear") { ProcessBuilder("rundll32.exe", "user32.dll,LockWorkStation").start() },
+            MenuRow("Sair") { ProcessBuilder("shutdown.exe", "/l").start() },
+            MenuRow("Desligar") { ProcessBuilder("shutdown.exe", "/s", "/t", "0").start() },
+            MenuRow("Reiniciar") { ProcessBuilder("shutdown.exe", "/r", "/t", "0").start() },
+        ))) + rows else rows
+        groupRows.takeIf { it.isNotEmpty() }?.let { MenuSection(null, it) }
+    }
+    return DockMenu(sections, emptyList(), width = 230.dp, rowHeight = 32.dp)
 }
 
 private fun appMenu(itemId: String, state: DockUiState, apps: TaskbarApps, dispatch: (UiEvent) -> Unit): DockMenu? {
@@ -155,8 +200,9 @@ internal object MenuLayout {
     val DividerHeight = 9.dp
 
     fun height(menu: DockMenu): Dp {
-        var h = Padding * 2 + RowHeight * menu.actions.size
-        menu.sections.forEach { h += HeaderHeight + RowHeight * it.rows.size }
+        var h = Padding * 2 + menu.rowHeight * menu.actions.size
+        menu.sections.forEach { h += (if (it.title == null) 0.dp else HeaderHeight) + menu.rowHeight * it.rows.size }
+        h += DividerHeight * (menu.sections.size - 1).coerceAtLeast(0)
         if (menu.sections.isNotEmpty() && menu.actions.isNotEmpty()) h += DividerHeight
         return h
     }
@@ -175,39 +221,53 @@ private val GlyphFont: FontFamily by lazy {
 }
 
 @Composable
-internal fun DockMenuPopup(menu: DockMenu, onDismiss: () -> Unit) {
+internal fun DockMenuPopup(menu: DockMenu, onDismiss: () -> Unit, onSubmenuChange: (Boolean) -> Unit = {}) {
     val shape = RoundedCornerShape(8.dp)
     Column(
         Modifier.fillMaxSize().clip(shape).background(MenuBackground).border(1.dp, MenuBorder, shape).padding(MenuLayout.Padding),
     ) {
-        menu.sections.forEach { section ->
-            Box(Modifier.fillMaxWidth().height(MenuLayout.HeaderHeight).padding(start = 12.dp, top = 8.dp)) {
-                Text(section.title.orEmpty(), color = MenuText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        menu.sections.forEachIndexed { index, section ->
+            if (index > 0) MenuDivider()
+            if (section.title != null) {
+                Box(Modifier.fillMaxWidth().height(MenuLayout.HeaderHeight).padding(start = 12.dp, top = 8.dp)) {
+                    Text(section.title, color = MenuText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
             }
-            section.rows.forEach { MenuRowView(it, onDismiss) }
+            section.rows.forEach { MenuRowView(it, onDismiss, onSubmenuChange, menu.rowHeight) }
         }
         if (menu.sections.isNotEmpty() && menu.actions.isNotEmpty()) {
-            Box(Modifier.fillMaxWidth().height(MenuLayout.DividerHeight), contentAlignment = Alignment.Center) {
-                Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
-            }
+            MenuDivider()
         }
-        menu.actions.forEach { MenuRowView(it, onDismiss) }
+        menu.actions.forEach { MenuRowView(it, onDismiss, onSubmenuChange, menu.rowHeight) }
     }
 }
 
 @Composable
-private fun MenuRowView(row: MenuRow, onDismiss: () -> Unit) {
+private fun MenuDivider() {
+    Box(Modifier.fillMaxWidth().height(MenuLayout.DividerHeight), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
+    }
+}
+
+@Composable
+private fun MenuRowView(row: MenuRow, onDismiss: () -> Unit, onSubmenuChange: (Boolean) -> Unit = {}, rowHeight: Dp = MenuLayout.RowHeight) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
+    var submenuOpen by remember { mutableStateOf(false) }
     val color = if (row.enabled) MenuText else MenuDisabled
     Row(
-        Modifier.fillMaxWidth().height(MenuLayout.RowHeight).clip(RoundedCornerShape(4.dp))
+        Modifier.fillMaxWidth().height(rowHeight).clip(RoundedCornerShape(4.dp))
             .background(if (hovered && row.enabled) Color(0x14FFFFFF) else Color.Transparent)
             .hoverable(interaction)
             .clickable(interaction, indication = null, enabled = row.enabled) {
-                onDismiss()
-                // Launching can block briefly (ShellExecute); keep it off the UI thread.
-                Thread({ runCatching(row.run) }, "dock-menu-action").apply { isDaemon = true }.start()
+                if (row.submenu != null) {
+                    submenuOpen = true
+                    onSubmenuChange(true)
+                } else {
+                    onDismiss()
+                    // Launching can block briefly (ShellExecute); keep it off the UI thread.
+                    Thread({ runCatching(row.run) }, "dock-menu-action").apply { isDaemon = true }.start()
+                }
             }
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -223,5 +283,33 @@ private fun MenuRowView(row: MenuRow, onDismiss: () -> Unit) {
             row.label, color = color, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             fontWeight = if (row.bold) FontWeight.SemiBold else FontWeight.Normal,
         )
+        if (row.submenu != null) {
+            Spacer(Modifier.weight(1f))
+            Text("›", color = color, fontSize = 18.sp)
+        }
+    }
+    if (submenuOpen && row.submenu != null) {
+        Popup(
+            popupPositionProvider = object : PopupPositionProvider {
+                override fun calculatePosition(anchorBounds: IntRect, windowSize: IntSize,
+                                               layoutDirection: LayoutDirection, popupContentSize: IntSize): IntOffset {
+                    val x = if (anchorBounds.right + popupContentSize.width <= windowSize.width)
+                        anchorBounds.right else anchorBounds.left - popupContentSize.width
+                    return IntOffset(x, anchorBounds.top.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)))
+                }
+            },
+            onDismissRequest = {
+                submenuOpen = false
+                onSubmenuChange(false)
+                onDismiss()
+            },
+            properties = PopupProperties(focusable = true),
+        ) {
+            val shape = RoundedCornerShape(8.dp)
+            Column(Modifier.width(210.dp).clip(shape).background(MenuBackground)
+                .border(1.dp, MenuBorder, shape).padding(MenuLayout.Padding)) {
+                row.submenu.forEach { MenuRowView(it, onDismiss, rowHeight = rowHeight) }
+            }
+        }
     }
 }

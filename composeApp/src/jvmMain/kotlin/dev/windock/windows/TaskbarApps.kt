@@ -14,6 +14,7 @@ import com.sun.jna.ptr.IntByReference
 import dev.windock.mvi.DockItem
 import dev.windock.mvi.PinnedApp
 import dev.windock.mvi.ShellAction
+import java.awt.GraphicsEnvironment
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -202,6 +203,8 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         when (action) {
             ShellAction.START -> pressKeys(Win32.VK_LWIN)
             ShellAction.QUICK_SETTINGS -> pressKeys(Win32.VK_LWIN, 'A'.code)
+            ShellAction.SWITCH_LANGUAGE -> pressKeys(Win32.VK_LWIN, 0x20)
+            ShellAction.TOGGLE_JAPANESE_IME -> pressKeys(0x12, 0xC0)
             ShellAction.NOTIFICATIONS -> pressKeys(Win32.VK_LWIN, 'N'.code)
             ShellAction.WIDGETS -> pressKeys(Win32.VK_LWIN, 'W'.code)
             // Win+D toggles: minimizes everything to show the desktop, and a second press brings it all back.
@@ -212,7 +215,54 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         }
     }
 
-    fun openPowerUserMenu() = pressKeys(Win32.VK_LWIN, 'X'.code)
+    fun openTrayOverflow(): Boolean = NativeTaskbar.showOverflow(
+        open = {
+            pressKeys(Win32.VK_LWIN, 'B'.code)
+            Thread.sleep(120)
+            pressKeys(0x20)
+        },
+        fallbackKey = { pressKeys(0x0D) },
+    )
+
+    /** Moves Explorer's real Win+X popup above the dock's Start button. */
+    fun openPowerUserMenuAt(x: Int, y: Int, barHeightDp: Float): Boolean {
+        fun popups(): List<HWND> {
+            val found = mutableListOf<HWND>()
+            user32.EnumWindows({ hwnd, _ ->
+                if (user32.IsWindowVisible(hwnd)) {
+                    val className = CharArray(80)
+                    user32.GetClassName(hwnd, className, className.size)
+                    if (com.sun.jna.Native.toString(className) == "Xaml_WindowedPopupClass") {
+                        val rect = com.sun.jna.platform.win32.WinDef.RECT()
+                        user32.GetWindowRect(hwnd, rect)
+                        if (rect.right - rect.left in 150..420 && rect.bottom - rect.top >= 300) found += hwnd
+                    }
+                }
+                true
+            }, null)
+            return found
+        }
+        val before = popups().mapTo(HashSet()) { com.sun.jna.Pointer.nativeValue(it.pointer) }
+        pressKeys(Win32.VK_LWIN, 'X'.code)
+        val popup = (0 until 20).firstNotNullOfOrNull {
+            popups().firstOrNull { com.sun.jna.Pointer.nativeValue(it.pointer) !in before }
+                ?: run { Thread.sleep(30); null }
+        } ?: return false
+        val rect = com.sun.jna.platform.win32.WinDef.RECT().also { user32.GetWindowRect(popup, it) }
+        val width = rect.right - rect.left
+        val height = rect.bottom - rect.top
+        val screen = GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
+        val scale = screen.defaultTransform.scaleX
+        val minX = (screen.bounds.x * scale).toInt()
+        val minY = (screen.bounds.y * scale).toInt()
+        val maxX = ((screen.bounds.x + screen.bounds.width) * scale).toInt()
+        val maxY = ((screen.bounds.y + screen.bounds.height) * scale).toInt()
+        val left = (x - width / 2).coerceIn(minX + 8, maxOf(minX + 8, maxX - width - 8))
+        val menuBottom = minOf(y - 8, maxY - (barHeightDp * scale).toInt() - 8)
+        val top = (menuBottom - height).coerceIn(minY + 8, maxOf(minY + 8, maxY - height - 8))
+        return user32.SetWindowPos(popup, null, left, top, 0, 0,
+            Win32.SWP_NOSIZE or Win32.SWP_NOACTIVATE or 0x0004)
+    }
 
     /** Shows the standard "empty the Recycle Bin?" confirmation and empties it. */
     fun emptyRecycleBin() {

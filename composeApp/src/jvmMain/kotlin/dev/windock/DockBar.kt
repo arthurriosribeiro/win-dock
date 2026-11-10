@@ -719,6 +719,23 @@ private fun Tray(status: SystemStatus, now: LocalDateTime, ink: BarInk, hover: D
     val quickSettings = { onEvent(UiEvent.LaunchItem(ShellAction.QUICK_SETTINGS)) }
     Row(Modifier.background(ink.traySurface, RoundedCornerShape(10.dp)),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        TrayButton("tray:more", "Mostrar ícones ocultos", hover, ink,
+            { onEvent(UiEvent.LaunchItem(ShellAction.TRAY_OVERFLOW)) }) {
+            Text("⌃", color = ink.content, fontSize = 18.sp, lineHeight = 18.sp)
+        }
+        if (status.keyboardLanguage.isNotEmpty()) {
+            TrayButton("tray:language", "Idioma do teclado: ${status.keyboardLanguage}", hover, ink,
+                { onEvent(UiEvent.LaunchItem(ShellAction.SWITCH_LANGUAGE)) }) {
+                Text(status.keyboardLanguage, color = ink.content, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            }
+            if (status.keyboardLanguage == "JPN") {
+                val mode = status.imeMode ?: "A"
+                TrayButton("tray:ime", "Modo de entrada japonês: $mode", hover, ink,
+                    { onEvent(UiEvent.LaunchItem(ShellAction.TOGGLE_JAPANESE_IME)) }) {
+                    Text(mode, color = ink.content, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
         Column(horizontalAlignment = Alignment.Start) {
             status.battery?.let { battery ->
                 TrayButton("tray:battery", batteryLabel(battery), hover, ink, quickSettings) {
@@ -744,6 +761,10 @@ private fun Tray(status: SystemStatus, now: LocalDateTime, ink: BarInk, hover: D
                 Text("%02d:%02d".format(now.hour, now.minute), color = ink.content, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, lineHeight = 17.sp)
                 Text(now.format(DateTimeFormatter.ofPattern("dd/MM/yyyy")), color = ink.muted, fontSize = 10.sp, lineHeight = 12.sp)
             }
+        }
+        TrayButton("tray:notifications", "Notificações", hover, ink,
+            { onEvent(UiEvent.LaunchItem(ShellAction.NOTIFICATIONS)) }) {
+            Text("🔔", color = ink.content, fontSize = 15.sp)
         }
     }
 }

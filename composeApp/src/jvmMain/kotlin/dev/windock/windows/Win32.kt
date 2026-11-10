@@ -4,6 +4,7 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.platform.win32.WinDef.HWND
 import com.sun.jna.ptr.IntByReference
+import com.sun.jna.ptr.LongByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 
@@ -13,6 +14,9 @@ internal interface User32Ex : StdCallLibrary {
     fun SwitchToThisWindow(hWnd: HWND, fUnknown: Boolean)
     fun IsIconic(hWnd: HWND): Boolean
     fun keybd_event(bVk: Byte, bScan: Byte, dwFlags: Int, dwExtraInfo: Pointer?)
+    fun GetKeyboardLayout(threadId: Int): Pointer?
+    fun SendMessageTimeoutW(hWnd: HWND, message: Int, wParam: Long, lParam: Long,
+                            flags: Int, timeoutMs: Int, result: LongByReference): Long
 
     companion object {
         val INSTANCE: User32Ex = Native.load("user32", User32Ex::class.java, W32APIOptions.DEFAULT_OPTIONS)

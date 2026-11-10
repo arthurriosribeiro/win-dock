@@ -44,6 +44,9 @@ object ShellAction {
     const val DOWNLOADS = "shell:downloads"
     const val RECYCLE_BIN = "shell:recycle-bin"
     const val QUICK_SETTINGS = "shell:quick-settings"
+    const val TRAY_OVERFLOW = "shell:tray-overflow"
+    const val SWITCH_LANGUAGE = "shell:switch-language"
+    const val TOGGLE_JAPANESE_IME = "shell:toggle-japanese-ime"
     const val NOTIFICATIONS = "shell:notifications"
     const val WIDGETS = "shell:widgets"
     const val SHOW_DESKTOP = "shell:show-desktop"
@@ -68,6 +71,9 @@ data class SystemStatus(
     val volumePercent: Int? = null,
     val muted: Boolean = false,
     val recycleBinFull: Boolean = false,
+    val keyboardLanguage: String = "",
+    /** Active Japanese IME input mode, distinct from the keyboard layout. */
+    val imeMode: String? = null,
 )
 
 enum class PlaybackState { PLAYING, PAUSED, STOPPED }

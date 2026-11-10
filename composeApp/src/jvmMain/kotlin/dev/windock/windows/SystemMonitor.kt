@@ -8,15 +8,31 @@ import com.sun.jna.platform.win32.Guid.GUID
 import com.sun.jna.platform.win32.Ole32
 import com.sun.jna.ptr.FloatByReference
 import com.sun.jna.ptr.IntByReference
+import com.sun.jna.ptr.LongByReference
 import com.sun.jna.ptr.PointerByReference
+import com.sun.jna.platform.win32.User32
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import dev.windock.mvi.BatteryStatus
 import dev.windock.mvi.NetworkKind
 import dev.windock.mvi.SystemStatus
 import java.net.NetworkInterface
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+
+private val virtualNetworkPattern = Regex("virtual|hyper-v|vmware|virtualbox|vethernet|loopback|bluetooth|tap-|wan miniport|vpn|tunnel", RegexOption.IGNORE_CASE)
+private val wirelessNetworkPattern = Regex("wi-?fi|wireless|802\\.11|wlan", RegexOption.IGNORE_CASE)
+
+/** The IMM mode is separate from the keyboard layout: Japanese can be A, あ, or ア. */
+@Suppress("FunctionName")
+internal interface Imm32Ex : StdCallLibrary {
+    fun ImmGetDefaultIMEWnd(window: com.sun.jna.platform.win32.WinDef.HWND): com.sun.jna.platform.win32.WinDef.HWND?
+
+    companion object {
+        val INSTANCE: Imm32Ex = Native.load("imm32", Imm32Ex::class.java, W32APIOptions.DEFAULT_OPTIONS)
+    }
+}
 
 @Structure.FieldOrder("ACLineStatus", "BatteryFlag", "BatteryLifePercent", "SystemStatusFlag", "BatteryLifeTime", "BatteryFullLifeTime")
 internal class SystemPowerStatus : Structure() {
@@ -38,6 +54,7 @@ internal class RecycleBinInfo : Structure() {
 @Suppress("FunctionName")
 internal interface Kernel32Ex : StdCallLibrary {
     fun GetSystemPowerStatus(status: SystemPowerStatus): Boolean
+    fun GetLocaleInfoW(locale: Int, type: Int, buffer: CharArray, size: Int): Int
     /** With both sizes set to -1, trims the process's working set: idle pages go back to the OS. */
     fun SetProcessWorkingSetSize(process: com.sun.jna.platform.win32.WinNT.HANDLE, minimum: com.sun.jna.platform.win32.BaseTSD.SIZE_T, maximum: com.sun.jna.platform.win32.BaseTSD.SIZE_T): Boolean
 
@@ -154,7 +171,8 @@ internal class SystemMonitor(private val onChange: (SystemStatus) -> Unit) {
     fun stop() = executor.shutdownNow()
 
     private fun poll() {
-        var next = readVolume(status)
+        val (language, imeMode) = readKeyboardInput()
+        var next = readVolume(status).copy(keyboardLanguage = language, imeMode = imeMode)
         if (tick % 5 == 0) {
             // Re-resolve the default output now and then, so a switch to headphones is picked up.
             if (tick % 10 == 0) volume.reset()
@@ -193,13 +211,36 @@ internal class SystemMonitor(private val onChange: (SystemStatus) -> Unit) {
         )
     }
 
+    private fun readKeyboardInput(): Pair<String, String?> {
+        val foreground = User32.INSTANCE.GetForegroundWindow() ?: return status.keyboardLanguage to status.imeMode
+        val thread = User32.INSTANCE.GetWindowThreadProcessId(foreground, null)
+        val layout = User32Ex.INSTANCE.GetKeyboardLayout(thread) ?: return status.keyboardLanguage to status.imeMode
+        val localeId = (Pointer.nativeValue(layout) and 0xffff).toInt()
+        val buffer = CharArray(16)
+        val length = Kernel32Ex.INSTANCE.GetLocaleInfoW(localeId, 0x59, buffer, buffer.size)
+        if (length <= 1) return status.keyboardLanguage to status.imeMode
+        val code = String(buffer, 0, length - 1)
+        val language = runCatching { Locale.forLanguageTag(code).isO3Language.uppercase(Locale.ROOT) }
+            .getOrDefault(code.uppercase(Locale.ROOT))
+        if (language != "JPN") return language to null
+        val imeWindow = Imm32Ex.INSTANCE.ImmGetDefaultIMEWnd(foreground) ?: return language to "A"
+        fun query(command: Long): Long? {
+            val result = LongByReference()
+            val sent = User32Ex.INSTANCE.SendMessageTimeoutW(imeWindow, 0x0283, command, 0L, 0x0002, 100, result)
+            return result.value.takeIf { sent != 0L }
+        }
+        if (query(0x0005L) != 1L) return language to "A"
+        val conversion = query(0x0001L) ?: return language to "あ"
+        return language to if (conversion and 0x0002L != 0L) "ア" else "あ"
+    }
+
     private fun readNetwork(): NetworkKind {
-        val virtual = Regex("virtual|hyper-v|vmware|virtualbox|vethernet|loopback|bluetooth|tap-|wan miniport|vpn|tunnel", RegexOption.IGNORE_CASE)
+        val virtual = virtualNetworkPattern
         val connected = NetworkInterface.networkInterfaces().toList().filter { nic ->
             nic.isUp && !nic.isLoopback && !nic.isVirtual && !virtual.containsMatchIn(nic.displayName ?: "") &&
                 nic.inetAddresses.toList().any { !it.isLinkLocalAddress && !it.isLoopbackAddress }
         }
-        val wireless = Regex("wi-?fi|wireless|802\\.11|wlan", RegexOption.IGNORE_CASE)
+        val wireless = wirelessNetworkPattern
         return when {
             connected.any { wireless.containsMatchIn(it.displayName ?: "") || it.name.startsWith("wlan") } -> NetworkKind.WIFI
             connected.isNotEmpty() -> NetworkKind.ETHERNET

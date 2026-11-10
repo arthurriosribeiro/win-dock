@@ -308,19 +308,35 @@ private fun ApplicationScope.DockApp(initial: DockUiState) {
     LaunchedEffect(Unit) {
         store.navigation.collect { event ->
             when (event) {
-                is NavEvent.LaunchItem -> withContext(Dispatchers.IO) {
-                    runCatching {
-                        if (event.itemId.startsWith("shell:")) apps.runShellAction(event.itemId) else apps.activate(event.itemId)
+                is NavEvent.LaunchItem -> {
+                    if (event.itemId == ShellAction.TRAY_OVERFLOW) {
+                        val pointer = com.sun.jna.platform.win32.WinDef.POINT().also { User32.INSTANCE.GetCursorPos(it) }
+                        menu = null
+                        val opened = withContext(Dispatchers.IO) { runCatching { apps.openTrayOverflow() }.getOrDefault(false) }
+                        if (!opened) {
+                            buildContextMenu(ShellAction.TRAY_OVERFLOW, store.state.value, apps, store::dispatch)
+                                ?.let { menu = OpenMenu(it, pointer.x, pointer.y) }
+                        }
+                    } else withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (event.itemId.startsWith("shell:")) apps.runShellAction(event.itemId) else apps.activate(event.itemId)
+                        }
                     }
                 }
                 is NavEvent.ChangeVolume -> monitor.changeVolume(event.deltaPercent)
                 is NavEvent.ControlMedia -> withContext(Dispatchers.IO) { bridge.send(event.command) }
                 is NavEvent.ContextMenu -> {
                     val pointer = com.sun.jna.platform.win32.WinDef.POINT().also { User32.INSTANCE.GetCursorPos(it) }
-                    val built = withContext(Dispatchers.IO) {
-                        runCatching { buildContextMenu(event.itemId, store.state.value, apps, store::dispatch) }.getOrNull()
+                    val native = event.itemId == ShellAction.START && withContext(Dispatchers.IO) {
+                        runCatching { apps.openPowerUserMenuAt(pointer.x, pointer.y, store.state.value.barHeight().value) }
+                            .getOrDefault(false)
                     }
-                    menu = built?.let { OpenMenu(it, pointer.x, pointer.y) }
+                    if (native) menu = null else {
+                        val built = withContext(Dispatchers.IO) {
+                            runCatching { buildContextMenu(event.itemId, store.state.value, apps, store::dispatch) }.getOrNull()
+                        }
+                        menu = built?.let { OpenMenu(it, pointer.x, pointer.y) }
+                    }
                 }
                 is NavEvent.OpenTarget -> withContext(Dispatchers.IO) { runCatching { shellOpen(event.target) } }
                 // Back to the plain Windows taskbar: remember the choice, stop starting with Windows, and quit.
@@ -754,16 +770,20 @@ private class OpenMenu(val menu: DockMenu, val x: Int, val y: Int)
  */
 @Composable
 private fun MenuWindow(open: OpenMenu, aboveDock: Boolean, barHeight: Dp, onDismiss: () -> Unit) {
-    val screen = remember { GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration }
+    var submenuOpen by remember { mutableStateOf(false) }
+    val screen = remember(open) {
+        java.awt.MouseInfo.getPointerInfo()?.device?.defaultConfiguration
+            ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
+    }
     val bounds = screen.bounds
     val scale = screen.defaultTransform.scaleX.toFloat()
     val height = MenuLayout.height(open.menu)
     val pointerX = (open.x / scale).dp
     val pointerY = (open.y / scale).dp
-    val left = (pointerX - MenuLayout.Width / 2).coerceIn(bounds.x.dp + 8.dp, (bounds.x + bounds.width).dp - MenuLayout.Width - 8.dp)
+    val left = (pointerX - open.menu.width / 2).coerceIn(bounds.x.dp + 8.dp, (bounds.x + bounds.width).dp - open.menu.width - 8.dp)
     val top = (if (aboveDock) (bounds.y + bounds.height).dp - barHeight - 8.dp - height else pointerY - 8.dp - height)
-        .coerceAtLeast(bounds.y.dp + 8.dp)
-    val windowState = rememberWindowState(size = DpSize(MenuLayout.Width, height), position = WindowPosition(left, top))
+        .coerceIn(bounds.y.dp + 8.dp, maxOf(bounds.y.dp + 8.dp, (bounds.y + bounds.height).dp - height - 8.dp))
+    val windowState = rememberWindowState(size = DpSize(open.menu.width, height), position = WindowPosition(left, top))
     Window(
         onCloseRequest = onDismiss, title = "WinDock Menu", state = windowState,
         undecorated = true, transparent = false, resizable = false, alwaysOnTop = true, focusable = false,
@@ -783,7 +803,7 @@ private fun MenuWindow(open: OpenMenu, aboveDock: Boolean, barHeight: Dp, onDism
                 delay(30)
                 val pressed = user32.GetAsyncKeyState(VK_LBUTTON) < 0 || user32.GetAsyncKeyState(VK_RBUTTON) < 0
                 if (user32.GetAsyncKeyState(VK_ESCAPE) < 0) break
-                if (pressed && menuHwnd != null) {
+                if (pressed && menuHwnd != null && !submenuOpen) {
                     val cursor = com.sun.jna.platform.win32.WinDef.POINT().also { user32.GetCursorPos(it) }
                     val rect = com.sun.jna.platform.win32.WinDef.RECT().also { user32.GetWindowRect(menuHwnd, it) }
                     if (cursor.x !in rect.left until rect.right || cursor.y !in rect.top until rect.bottom) break
@@ -791,7 +811,7 @@ private fun MenuWindow(open: OpenMenu, aboveDock: Boolean, barHeight: Dp, onDism
             }
             onDismiss()
         }
-        DockMenuPopup(open.menu, onDismiss)
+        DockMenuPopup(open.menu, onDismiss) { submenuOpen = it }
     }
 }
 

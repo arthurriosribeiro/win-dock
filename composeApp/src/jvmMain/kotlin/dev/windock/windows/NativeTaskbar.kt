@@ -33,6 +33,7 @@ internal object NativeTaskbar {
      * down (e.g. during JVM shutdown) must not hide the taskbar again.
      */
     private var takenOver = false
+    @Volatile private var overflowRequested = false
 
     /** Told the original state when the taskbar is hidden, and null when it's given back. */
     @Volatile var listener: ((Int?) -> Unit)? = null
@@ -57,6 +58,7 @@ internal object NativeTaskbar {
     @Synchronized
     fun keepHidden(): Boolean {
         if (!Win32.isWindows || !takenOver) return false
+        if (overflowRequested) return false
         val tray = trayWindow() ?: return false
         if (!user32.IsWindowVisible(tray)) return false
         hide()
@@ -67,6 +69,7 @@ internal object NativeTaskbar {
     fun restore() {
         if (!Win32.isWindows) return
         takenOver = false
+        overflowRequested = false
         val original = DockSettings.nativeTaskbarState ?: return
         trayWindow()?.let { tray ->
             setState(tray, original)
@@ -80,6 +83,56 @@ internal object NativeTaskbar {
         val data = appBarData(tray).apply { lParam = LPARAM(state.toLong()) }
         Shell32.INSTANCE.SHAppBarMessage(DWORD(Win32.ABM_SETSTATE.toLong()), data)
     }
+
+    /** Opens Explorer's actual hidden-icons panel while keeping its taskbar alive behind the dock. */
+    fun showOverflow(open: () -> Unit, fallbackKey: () -> Unit): Boolean {
+        val tray = synchronized(this) {
+            if (!takenOver) return false
+            if (overflowRequested) return true
+            (trayWindow() ?: return false).also {
+                overflowRequested = true
+                user32.ShowWindow(it, Win32.SW_SHOWNA)
+            }
+        }
+        var opened = false
+        try {
+            Thread.sleep(80)
+            open()
+            fun waitForPanel(): HWND? {
+                repeat(10) {
+                    overflowWindow()?.let { return it }
+                    Thread.sleep(60)
+                }
+                return null
+            }
+            var panel = waitForPanel()
+            if (panel == null) {
+                fallbackKey()
+                panel = waitForPanel()
+            }
+            if (panel == null) return false
+            opened = true
+            Thread({
+                try {
+                    while (overflowRequested && user32.IsWindowVisible(panel)) Thread.sleep(100)
+                } finally {
+                    synchronized(this) {
+                        overflowRequested = false
+                        if (takenOver) user32.ShowWindow(tray, Win32.SW_HIDE)
+                    }
+                }
+            }, "dock-native-tray-overflow").apply { isDaemon = true }.start()
+            return true
+        } finally {
+            if (!opened) synchronized(this) {
+                overflowRequested = false
+                if (takenOver) user32.ShowWindow(tray, Win32.SW_HIDE)
+            }
+        }
+    }
+
+    private fun overflowWindow(): HWND? = listOf("TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow")
+        .firstNotNullOfOrNull { name -> user32.FindWindow(name, null)?.takeIf(user32::IsWindowVisible) }
 }
 
 /** Registers the dock window as a bottom app bar so maximized windows stop above it. */
