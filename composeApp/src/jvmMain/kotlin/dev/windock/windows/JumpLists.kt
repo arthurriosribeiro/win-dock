@@ -97,12 +97,17 @@ internal object JumpLists {
     // ---------------------------------------------------------------- AppUserModelID
 
     /** The ID Windows groups a window under: explicit when the app set one, otherwise derived from its executable. */
-    fun appUserModelIdOf(window: HWND): String? = runCatching {
+    fun appUserModelIdOf(window: HWND): String? = windowStringProperty(window, 5)
+
+    /** Optional icon resource the app asks the Windows taskbar to use for its button. */
+    fun relaunchIconResourceOf(window: HWND): String? = windowStringProperty(window, 3)
+
+    private fun windowStringProperty(window: HWND, propertyId: Int): String? = runCatching {
         val ref = PointerByReference()
         if (ShellPropertyApi.INSTANCE.SHGetPropertyStoreForWindow(window, GUID("{886d8eeb-8cf2-4446-8d02-cdba1dbdcf99}"), ref) < 0 || ref.value == null) return null
         val store = ComObject(ref.value)
         try {
-            val key = PropertyKey(GUID("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"), 5)
+            val key = PropertyKey(GUID("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}"), propertyId)
             val value = Memory(24).apply { clear() }
             // IPropertyStore::GetValue(key, &propvariant)
             if (store.call(5, key, value) < 0) return null

@@ -17,6 +17,8 @@ import com.sun.jna.ptr.PointerByReference
 import com.sun.jna.win32.StdCallLibrary
 import com.sun.jna.win32.W32APIOptions
 import java.awt.image.BufferedImage
+import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -46,6 +48,7 @@ internal class AppIndex {
     /** Observable by Compose: an icon appearing here redraws the result that's waiting for it. */
     val icons = mutableStateMapOf<String, ImageBitmap>()
     private val requested = HashSet<String>()
+    private val failedAt = HashMap<String, Long>()
     private val iconThread = Executors.newSingleThreadExecutor { Thread(it, "dock-app-icons").apply { isDaemon = true } }
         .also { it.execute { Ole32.INSTANCE.CoInitializeEx(null, 2) } } // apartment-threaded, as the shell expects
 
@@ -56,10 +59,9 @@ internal class AppIndex {
             // -EncodedCommand (UTF-16LE, Base64) sidesteps Windows command-line quoting of the script.
             val script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-StartApps | ForEach-Object { \$_.Name + \"`t\" + \$_.AppID }"
             val encoded = java.util.Base64.getEncoder().encodeToString(script.toByteArray(Charsets.UTF_16LE))
-            val process = ProcessBuilder("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
-                .redirectErrorStream(true).start()
-            val lines = process.inputStream.bufferedReader(Charsets.UTF_8).readLines()
-            process.waitFor(30, TimeUnit.SECONDS)
+            val lines = readProcessOutput(
+                listOf("powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded), 30_000,
+            ) ?: return@runCatching
             val parsed = lines.mapNotNull { line ->
                 val parts = line.removePrefix("﻿").split('\t')
                 if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) StartApp(parts[0].trim(), parts[1].trim()) else null
@@ -69,11 +71,24 @@ internal class AppIndex {
     }
 
     /** The app's icon if loaded; otherwise starts loading it and returns null for now. */
-    fun icon(appId: String): ImageBitmap? {
-        icons[appId]?.let { return it }
-        synchronized(requested) { if (!requested.add(appId)) return null }
+    fun icon(appId: String): ImageBitmap? = requestIcon(appId, "shell:AppsFolder\\$appId")
+
+    /** Resolves a shortcut or executable through Explorer's shell image factory. */
+    fun fileIcon(file: String): ImageBitmap? = requestIcon("file:${file.lowercase()}:${File(file).lastModified()}", file)
+
+    private fun requestIcon(key: String, parsingName: String): ImageBitmap? {
+        icons[key]?.let { return it }
+        synchronized(requested) {
+            if (key in requested || System.currentTimeMillis() - (failedAt[key] ?: 0L) < 30_000L) return null
+            requested += key
+        }
         iconThread.execute {
-            loadIcon("shell:AppsFolder\\$appId")?.let { icons[appId] = it }
+            val icon = loadIcon(parsingName)
+            if (icon != null) icons[key] = icon
+            synchronized(requested) {
+                if (icon == null) failedAt[key] = System.currentTimeMillis() else failedAt.remove(key)
+                requested.remove(key)
+            }
         }
         return null
     }
@@ -128,5 +143,26 @@ internal class AppIndex {
     private companion object {
         const val ICON_PX = 64
         const val SIIGBF_ICONONLY = 0x4
+    }
+}
+
+/** Redirects output so a full pipe cannot block the child before the timeout expires. */
+internal fun readProcessOutput(command: List<String>, timeoutMillis: Long): List<String>? {
+    val output = Files.createTempFile("windock-start-apps-", ".txt")
+    var process: Process? = null
+    try {
+        val child = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start()
+        process = child
+        if (!child.waitFor(timeoutMillis, TimeUnit.MILLISECONDS) || child.exitValue() != 0) return null
+        return Files.readAllLines(output, Charsets.UTF_8)
+    } finally {
+        try {
+            if (process?.isAlive == true) {
+                process.destroyForcibly()
+                process.waitFor(2, TimeUnit.SECONDS)
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(output) }
+        }
     }
 }

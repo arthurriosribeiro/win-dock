@@ -12,6 +12,16 @@ import com.sun.jna.platform.win32.WinDef.UINT
 import com.sun.jna.platform.win32.WinUser.MONITORINFO
 import dev.windock.DockSettings
 
+internal data class PopupPosition(val left: Int, val top: Int)
+
+/** Place Explorer's hidden-icons panel over the dock chevron, constrained to the same monitor. */
+internal fun trayOverflowPosition(anchorX: Int, dockTop: Int, width: Int, height: Int,
+                                  screenLeft: Int, screenTop: Int, screenRight: Int, screenBottom: Int): PopupPosition {
+    val left = (anchorX - width / 2).coerceIn(screenLeft + 8, maxOf(screenLeft + 8, screenRight - width - 8))
+    val top = (dockTop - height - 8).coerceIn(screenTop + 8, maxOf(screenTop + 8, screenBottom - height - 8))
+    return PopupPosition(left, top)
+}
+
 /**
  * Hides the Windows taskbar while the dock replaces it, and gives it back afterwards.
  *
@@ -85,7 +95,7 @@ internal object NativeTaskbar {
     }
 
     /** Opens Explorer's actual hidden-icons panel while keeping its taskbar alive behind the dock. */
-    fun showOverflow(open: () -> Unit, fallbackKey: () -> Unit): Boolean {
+    fun showOverflow(anchorX: Int, dockWindow: HWND?, open: () -> Unit, fallbackKey: () -> Unit): Boolean {
         val tray = synchronized(this) {
             if (!takenOver) return false
             if (overflowRequested) return true
@@ -112,6 +122,25 @@ internal object NativeTaskbar {
             }
             if (panel == null) return false
             opened = true
+            if (dockWindow != null) {
+                val dockRect = RECT()
+                val panelRect = RECT()
+                val monitor = MONITORINFO()
+                if (user32.GetWindowRect(dockWindow, dockRect) && user32.GetWindowRect(panel, panelRect) &&
+                    user32.GetMonitorInfo(user32.MonitorFromWindow(dockWindow, 2 /* nearest */), monitor).toInt() != 0) {
+                    val screen = monitor.rcMonitor
+                    val position = trayOverflowPosition(anchorX, dockRect.top,
+                        panelRect.right - panelRect.left, panelRect.bottom - panelRect.top,
+                        screen.left, screen.top, screen.right, screen.bottom)
+                    // Explorer may update the panel position again while its opening animation completes.
+                    repeat(8) { attempt ->
+                        if (user32.IsWindowVisible(panel)) user32.SetWindowPos(panel, null,
+                            position.left, position.top, 0, 0,
+                            Win32.SWP_NOSIZE or Win32.SWP_NOACTIVATE or 0x0004 /* NOZORDER */)
+                        if (attempt < 7) Thread.sleep(30)
+                    }
+                }
+            }
             Thread({
                 try {
                     while (overflowRequested && user32.IsWindowVisible(panel)) Thread.sleep(100)

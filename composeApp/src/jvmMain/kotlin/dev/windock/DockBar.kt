@@ -165,6 +165,11 @@ internal class DockHover {
     var target by mutableStateOf<HoverTarget?>(null)
     /** The floating capsule's left and right edges (px from the bar's left), where the mascot walks. */
     var capsuleSpan by mutableStateOf<ClosedFloatingPointRange<Float>?>(null)
+    /** Start tile's left edge in the dock window's pixels, even after hover leaves the tile. */
+    var startButtonLeftPx: Float? = null
+    /** Hidden-icons chevron's centre in the dock window's pixels. */
+    var overflowButtonCenterPx: Float? = null
+    var dockWindowHandle: com.sun.jna.platform.win32.WinDef.HWND? = null
 }
 
 internal data class HoverTarget(val id: String, val label: String, val centerX: Float)
@@ -557,7 +562,12 @@ private fun hoverReporting(id: String, label: String, hover: DockHover, interact
         else if (hover.target?.id == id) hover.target = null
     }
     DisposableEffect(id) { onDispose { if (hover.target?.id == id) hover.target = null } }
-    return Modifier.onGloballyPositioned { center.floatValue = it.boundsInWindow().center.x }.hoverable(interaction)
+    return Modifier.onGloballyPositioned {
+        val bounds = it.boundsInWindow()
+        center.floatValue = bounds.center.x
+        if (id == ShellAction.START) hover.startButtonLeftPx = bounds.left
+        if (id == "tray:more") hover.overflowButtonCenterPx = bounds.center.x
+    }.hoverable(interaction)
 }
 
 @Composable

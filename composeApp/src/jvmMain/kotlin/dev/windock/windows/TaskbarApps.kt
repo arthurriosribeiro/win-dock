@@ -1,6 +1,7 @@
 package dev.windock.windows
 
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.runtime.mutableStateMapOf
 import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.Kernel32Util
 import com.sun.jna.platform.win32.Shell32
@@ -26,18 +27,47 @@ internal data class AppWindow(val hwnd: HWND, val title: String, val exePath: St
 /** A shortcut pinned to the native taskbar. [target] is the resolved executable when the .lnk records one. */
 internal data class PinnedShortcut(val file: File, val name: String, val target: String?, val arguments: String? = null)
 
+/** Align the native Win+X popup with the Start tile, while keeping it on its monitor. */
+internal fun powerUserMenuLeft(buttonLeft: Int, menuWidth: Int, screenLeft: Int, screenRight: Int): Int =
+    buttonLeft.coerceIn(screenLeft + 8, maxOf(screenLeft + 8, screenRight - menuWidth - 8))
+
+private data class NativePin(val shortcut: PinnedShortcut, val id: String, val legacyId: String, val modelId: String?)
+
+/** Keep the old executable ID for a sole pin, but distinguish shortcuts sharing that executable. */
+internal fun nativeShortcutId(legacyId: String, shortcutPath: String, modelId: String?, duplicateCount: Int): String =
+    if (duplicateCount <= 1) legacyId else modelId?.takeIf { it.isNotBlank() }?.let { "aumid:${it.lowercase()}" }
+        ?: shortcutPath.lowercase()
+
+/** Windows groups explicit AppUserModelIDs separately, even when their processes share one executable. */
+internal fun taskbarGroupId(exePath: String, windowHandle: Long, modelId: String?, pinnedModelIds: Map<String, String>,
+                           webAppIds: Map<String, String>): String {
+    val exe = exePath.lowercase()
+    val model = modelId?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+    if (model != null) {
+        if (exe.endsWith("\\chrome.exe") || exe.endsWith("\\msedge.exe")) {
+            (webAppIds[model] ?: webAppIds[model.substringAfter("_crx_", "")])?.let { return it }
+        }
+        return pinnedModelIds[model] ?: "aumid:$model"
+    }
+    return if (exe.endsWith("\\applicationframehost.exe")) "hwnd:$windowHandle" else exe
+}
+
 /**
  * Mirrors what the native taskbar shows: shortcuts pinned to it plus every app with an open window,
- * merged by executable so a pinned Chrome and its open windows are one icon.
+ * grouped by Windows app identity when available, with executable grouping as a fallback.
  */
 internal class TaskbarApps(private val appIndex: AppIndex? = null) {
     private val user32 = User32.INSTANCE
     private val pinnedFolder = File(System.getenv("APPDATA") ?: "", "Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar")
     private var pinnedStamp = -1L
     private var pinned: List<PinnedShortcut> = emptyList()
+    @Volatile private var pinnedById: Map<String, PinnedShortcut> = emptyMap()
     private val exeByPid = HashMap<Int, String>()
-    private val icons = ConcurrentHashMap<String, ImageBitmap>()
-    private val missingIcons = ConcurrentHashMap.newKeySet<String>()
+    private val icons = mutableStateMapOf<String, ImageBitmap>()
+    private val windowIcons = mutableStateMapOf<String, ImageBitmap>()
+    private val windowIconSources = ConcurrentHashMap<String, Long>()
+    private val missingIcons = ConcurrentHashMap<String, Long>()
+    private val missingWindowIcons = ConcurrentHashMap<String, Long>()
     @Volatile private var appUserModelIds: Map<String, String> = emptyMap()
 
     @Volatile private var windowsByApp: Map<String, List<AppWindow>> = emptyMap()
@@ -49,8 +79,15 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
     @Volatile var hiddenPins: Set<String> = emptySet()
 
     fun icon(id: String): ImageBitmap? {
-        // Packaged Windows apps use an AppsFolder identity; their host .exe often has only a blank document icon.
+        // Explorer's app identity and pinned shortcut take priority over the process executable.
+        if (id.startsWith("hwnd:")) appUserModelIds[id]?.let { appIndex?.icon(it) }?.let { return it }
+        val target = launchTargets[id]
+        if (target?.endsWith(".lnk", ignoreCase = true) == true) {
+            appIndex?.fileIcon(target)?.let { return it }
+        }
+        windowIcons[id]?.let { return it }
         appUserModelIds[id]?.let { appIndex?.icon(it) }?.let { return it }
+        target?.let { appIndex?.fileIcon(it) }?.let { return it }
         return icons[id]
     }
 
@@ -65,8 +102,59 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
                 .map { PinnedShortcut(it, it.nameWithoutExtension, readShortcutTarget(it), readShortcutArguments(it)) }
         }
 
+        fun legacyId(shortcut: PinnedShortcut) = shortcut.target?.lowercase() ?: shortcut.file.path.lowercase()
+        val duplicateCounts = pinned.groupingBy(::legacyId).eachCount()
+        val nativePins = pinned.map { shortcut ->
+            val legacy = legacyId(shortcut)
+            val model = JumpLists.appUserModelIdOf(shortcut.file)?.lowercase()
+            NativePin(shortcut, nativeShortcutId(legacy, shortcut.file.path, model, duplicateCounts[legacy] ?: 1), legacy, model)
+        }.distinctBy { it.id }
+        fun hidden(pin: NativePin) = pin.id in hiddenPins || pin.legacyId in hiddenPins
+        val visibleNativePins = nativePins.filterNot(::hidden)
+        val dockPinsToShow = dockPins.filterNot { pin ->
+            visibleNativePins.any { it.id == pin.id || it.shortcut.file.path.equals(pin.target, ignoreCase = true) }
+        }
+        val pinnedByModel = HashMap<String, String>()
+        visibleNativePins.forEach { pin -> pin.modelId?.let { pinnedByModel.putIfAbsent(it, pin.id) } }
+        dockPinsToShow.forEach { pin ->
+            if (pin.target.endsWith(".lnk", true)) {
+                JumpLists.appUserModelIdOf(File(pin.target))?.lowercase()?.let { pinnedByModel.putIfAbsent(it, pin.id) }
+            }
+        }
+
+        val webAppIds = HashMap<String, String>()
+        fun registerWebApp(id: String, shortcut: File, arguments: String?) {
+            val extensionId = Regex("(?:^|\\s)--app-id=([a-z]{32})(?:\\s|$)", RegexOption.IGNORE_CASE)
+                .find(arguments.orEmpty())?.groupValues?.get(1)?.lowercase() ?: return
+            webAppIds[extensionId] = id
+            JumpLists.appUserModelIdOf(shortcut)?.lowercase()?.let { webAppIds[it] = id }
+        }
+        visibleNativePins.forEach { pin ->
+            registerWebApp(pin.id, pin.shortcut.file, pin.shortcut.arguments)
+        }
+        dockPinsToShow.forEach { pin ->
+            if (pin.target.endsWith(".lnk", true)) {
+                val shortcut = File(pin.target)
+                registerWebApp(pin.id, shortcut, readShortcutArguments(shortcut))
+            }
+        }
+
         val groups = LinkedHashMap<String, MutableList<AppWindow>>()
-        enumerateAppWindows().forEach { groups.getOrPut(appId(it)) { mutableListOf() } += it }
+        val modelIdsByWindow = HashMap<Long, String>()
+        enumerateAppWindows().forEach { window ->
+            val handle = com.sun.jna.Pointer.nativeValue(window.hwnd.pointer)
+            val model = JumpLists.appUserModelIdOf(window.hwnd)?.lowercase()
+            if (model != null) modelIdsByWindow[handle] = model
+            val id = taskbarGroupId(window.exePath, handle, model, pinnedByModel, webAppIds)
+            groups.getOrPut(id) { mutableListOf() } += window
+        }
+        windowIconSources.forEach { (id, handle) ->
+            if (groups[id].orEmpty().none { com.sun.jna.Pointer.nativeValue(it.hwnd.pointer) == handle }) {
+                windowIcons.remove(id)
+                windowIconSources.remove(id)
+            }
+        }
+        missingWindowIcons.keys.retainAll(groups.keys)
         val foreground = user32.GetForegroundWindow()
         val launch = HashMap<String, String>()
         val appIds = HashMap<String, String>()
@@ -79,33 +167,38 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
 
         // Native taskbar pins first (minus any hidden from the dock), then the dock's own pins,
         // then everything else that has a window open.
-        pinned.forEach { shortcut ->
-            val id = shortcut.target?.lowercase() ?: shortcut.file.path.lowercase()
-            if (id in hiddenPins) return@forEach
+        visibleNativePins.forEach { pin ->
+            val shortcut = pin.shortcut
+            val id = pin.id
             launch[id] = shortcut.file.path
-            JumpLists.appUserModelIdOf(shortcut.file)?.let { appIds[id] = it }
+            pin.modelId?.let { appIds[id] = it }
             // The shortcut carries the icon the taskbar shows (PWAs and Store apps have no useful exe icon).
-            loadIcon(id, shortcut.file)
+            loadIcon(id, shortcut.file, groups[id].orEmpty())
             items += item(id, shortcut.name, pinned = true)
         }
-        dockPins.forEach { pin ->
+        dockPinsToShow.forEach { pin ->
             if (items.any { it.id == pin.id }) return@forEach
             launch[pin.id] = pin.target
             if (pin.target.endsWith(".lnk", true)) JumpLists.appUserModelIdOf(File(pin.target))?.let { appIds[pin.id] = it }
-            loadIcon(pin.id, File(pin.target))
+            loadIcon(pin.id, File(pin.target), groups[pin.id].orEmpty())
             items += item(pin.id, pin.label, pinned = true)
         }
         groups.forEach { (id, windows) ->
-            if (id !in appIds) windows.firstNotNullOfOrNull { JumpLists.appUserModelIdOf(it.hwnd) }?.let { appIds[id] = it }
+            if (id !in appIds) windows.firstNotNullOfOrNull {
+                modelIdsByWindow[com.sun.jna.Pointer.nativeValue(it.hwnd.pointer)]
+            }?.let { appIds[id] = it }
         }
         val pinnedIds = items.mapTo(HashSet()) { it.id }
         groups.filterKeys { it !in pinnedIds }.forEach { (id, windows) ->
             val exe = File(windows.first().exePath)
             launch[id] = exe.path
-            loadIcon(id, exe)
-            items += item(id, if (id.startsWith("hwnd:")) windows.first().title else friendlyName(exe), pinned = false)
+            loadIcon(id, exe, windows)
+            val label = if (id.startsWith("hwnd:")) windows.first().title else
+                appIds[id]?.let { model -> appIndex?.apps?.firstOrNull { it.appId.equals(model, true) }?.name } ?: friendlyName(exe)
+            items += item(id, label, pinned = false)
         }
         windowsByApp = groups
+        pinnedById = nativePins.associate { it.id to it.shortcut }
         appUserModelIds = appIds
         launchTargets = launch
         labels = items.associate { it.id to it.label }
@@ -114,7 +207,7 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
 
     /** What a pin of this app would launch, or null when it can't be pinned (e.g. a Store app's window). */
     fun pinFor(id: String): PinnedApp? {
-        if (id.startsWith("hwnd:")) return null
+        if (id.startsWith("hwnd:") || id.startsWith("aumid:")) return null
         val target = launchTargets[id] ?: return null
         return PinnedApp(id, labels[id] ?: File(target).nameWithoutExtension, target)
     }
@@ -128,7 +221,7 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
     fun jumpList(id: String): List<JumpCategory> {
         val candidates = LinkedHashSet<String>()
         windowsByApp[id].orEmpty().take(3).forEach { w -> JumpLists.appUserModelIdOf(w.hwnd)?.let(candidates::add) }
-        pinned.firstOrNull { (it.target?.lowercase() ?: it.file.path.lowercase()) == id }?.let { JumpLists.appUserModelIdOf(it.file) }?.let(candidates::add)
+        pinnedById[id]?.let { JumpLists.appUserModelIdOf(it.file) }?.let(candidates::add)
         if (!id.startsWith("hwnd:")) {
             val exe = windowsByApp[id]?.firstOrNull()?.exePath ?: launchTargets[id]?.takeUnless { it.endsWith(".lnk", true) } ?: id
             candidates += JumpLists.defaultAppUserModelId(exe)
@@ -215,7 +308,9 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         }
     }
 
-    fun openTrayOverflow(): Boolean = NativeTaskbar.showOverflow(
+    fun openTrayOverflowAt(anchorX: Int, dockWindow: HWND?): Boolean = NativeTaskbar.showOverflow(
+        anchorX = anchorX,
+        dockWindow = dockWindow,
         open = {
             pressKeys(Win32.VK_LWIN, 'B'.code)
             Thread.sleep(120)
@@ -225,7 +320,7 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
     )
 
     /** Moves Explorer's real Win+X popup above the dock's Start button. */
-    fun openPowerUserMenuAt(x: Int, y: Int, barHeightDp: Float): Boolean {
+    fun openPowerUserMenuAt(buttonLeft: Int, y: Int, barHeightDp: Float): Boolean {
         fun popups(): List<HWND> {
             val found = mutableListOf<HWND>()
             user32.EnumWindows({ hwnd, _ ->
@@ -251,17 +346,24 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         val rect = com.sun.jna.platform.win32.WinDef.RECT().also { user32.GetWindowRect(popup, it) }
         val width = rect.right - rect.left
         val height = rect.bottom - rect.top
-        val screen = GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
+        val screen = java.awt.MouseInfo.getPointerInfo()?.device?.defaultConfiguration
+            ?: GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice.defaultConfiguration
         val scale = screen.defaultTransform.scaleX
         val minX = (screen.bounds.x * scale).toInt()
         val minY = (screen.bounds.y * scale).toInt()
         val maxX = ((screen.bounds.x + screen.bounds.width) * scale).toInt()
         val maxY = ((screen.bounds.y + screen.bounds.height) * scale).toInt()
-        val left = (x - width / 2).coerceIn(minX + 8, maxOf(minX + 8, maxX - width - 8))
+        val left = powerUserMenuLeft(buttonLeft, width, minX, maxX)
         val menuBottom = minOf(y - 8, maxY - (barHeightDp * scale).toInt() - 8)
         val top = (menuBottom - height).coerceIn(minY + 8, maxOf(minY + 8, maxY - height - 8))
-        return user32.SetWindowPos(popup, null, left, top, 0, 0,
-            Win32.SWP_NOSIZE or Win32.SWP_NOACTIVATE or 0x0004)
+        var moved = false
+        // Explorer can place the XAML popup again while its opening animation is finishing.
+        repeat(8) { attempt ->
+            moved = user32.SetWindowPos(popup, null, left, top, 0, 0,
+                Win32.SWP_NOSIZE or Win32.SWP_NOACTIVATE or 0x0004) || moved
+            if (attempt < 7) Thread.sleep(30)
+        }
+        return moved
     }
 
     /** Shows the standard "empty the Recycle Bin?" confirmation and empties it. */
@@ -304,12 +406,6 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         return true
     }
 
-    private fun appId(window: AppWindow): String {
-        // Store (UWP) apps all run inside ApplicationFrameHost, so they're told apart by window.
-        val exe = window.exePath.lowercase()
-        return if (exe.endsWith("\\applicationframehost.exe")) "hwnd:${com.sun.jna.Pointer.nativeValue(window.hwnd.pointer)}" else exe
-    }
-
     private fun windowTitle(hwnd: HWND): String {
         val buffer = CharArray(user32.GetWindowTextLength(hwnd) + 1)
         user32.GetWindowText(hwnd, buffer, buffer.size)
@@ -333,10 +429,25 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         User32Ex.INSTANCE.SwitchToThisWindow(hwnd, true)
     }
 
-    private fun loadIcon(id: String, file: File) {
-        if (icons.containsKey(id) || id in missingIcons) return
-        val icon = systemIcon(file)
-        if (icon == null) missingIcons += id else icons[id] = icon
+    private fun loadIcon(id: String, file: File, windows: List<AppWindow>) {
+        val now = System.currentTimeMillis()
+        if (windows.isNotEmpty() && id !in windowIcons && retryDue(missingWindowIcons[id], now)) {
+            val native = windows.firstNotNullOfOrNull { window ->
+                (JumpLists.relaunchIconResourceOf(window.hwnd)?.let(::resourceIcon) ?: windowIcon(window.hwnd))?.also {
+                    windowIconSources[id] = com.sun.jna.Pointer.nativeValue(window.hwnd.pointer)
+                }
+            }
+            if (native == null) missingWindowIcons[id] = now else {
+                windowIcons[id] = native
+                missingWindowIcons.remove(id)
+            }
+        }
+        if (id in icons || !retryDue(missingIcons[id], now)) return
+        val fallback = systemIcon(file)
+        if (fallback == null) missingIcons[id] = now else {
+            icons[id] = fallback
+            missingIcons.remove(id)
+        }
     }
 
     private val names = HashMap<String, String>()
@@ -346,6 +457,8 @@ internal class TaskbarApps(private val appIndex: AppIndex? = null) {
         fileDescription(exe) ?: exe.nameWithoutExtension.replace('_', ' ').replace('-', ' ').replaceFirstChar { it.uppercase() }
     }
 }
+
+private fun retryDue(lastFailure: Long?, now: Long): Boolean = lastFailure == null || now - lastFailure >= 30_000L
 
 private fun fileDescription(exe: File): String? = runCatching {
     val version = Version.INSTANCE

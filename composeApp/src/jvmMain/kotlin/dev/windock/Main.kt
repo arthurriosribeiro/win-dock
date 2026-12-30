@@ -312,7 +312,13 @@ private fun ApplicationScope.DockApp(initial: DockUiState) {
                     if (event.itemId == ShellAction.TRAY_OVERFLOW) {
                         val pointer = com.sun.jna.platform.win32.WinDef.POINT().also { User32.INSTANCE.GetCursorPos(it) }
                         menu = null
-                        val opened = withContext(Dispatchers.IO) { runCatching { apps.openTrayOverflow() }.getOrDefault(false) }
+                        val opened = withContext(Dispatchers.IO) {
+                            val dockWindow = hover.dockWindowHandle
+                            val rect = com.sun.jna.platform.win32.WinDef.RECT()
+                            val anchorX = dockWindow?.takeIf { User32.INSTANCE.GetWindowRect(it, rect) }
+                                ?.let { hover.overflowButtonCenterPx?.let { center -> rect.left + center.roundToInt() } } ?: pointer.x
+                            runCatching { apps.openTrayOverflowAt(anchorX, dockWindow) }.getOrDefault(false)
+                        }
                         if (!opened) {
                             buildContextMenu(ShellAction.TRAY_OVERFLOW, store.state.value, apps, store::dispatch)
                                 ?.let { menu = OpenMenu(it, pointer.x, pointer.y) }
@@ -328,10 +334,14 @@ private fun ApplicationScope.DockApp(initial: DockUiState) {
                 is NavEvent.ContextMenu -> {
                     val pointer = com.sun.jna.platform.win32.WinDef.POINT().also { User32.INSTANCE.GetCursorPos(it) }
                     val native = event.itemId == ShellAction.START && withContext(Dispatchers.IO) {
-                        runCatching { apps.openPowerUserMenuAt(pointer.x, pointer.y, store.state.value.barHeight().value) }
+                        val rect = com.sun.jna.platform.win32.WinDef.RECT()
+                        val anchorLeft = hover.dockWindowHandle?.takeIf { User32.INSTANCE.GetWindowRect(it, rect) }
+                            ?.let { hover.startButtonLeftPx?.let { left -> rect.left + left.roundToInt() } } ?: pointer.x
+                        runCatching { apps.openPowerUserMenuAt(anchorLeft, pointer.y, store.state.value.barHeight().value) }
                             .getOrDefault(false)
                     }
-                    if (native) menu = null else {
+                    // The Start button always uses Explorer's Win+X menu so its actions match the native taskbar.
+                    if (native || event.itemId == ShellAction.START) menu = null else {
                         val built = withContext(Dispatchers.IO) {
                             runCatching { buildContextMenu(event.itemId, store.state.value, apps, store::dispatch) }.getOrNull()
                         }
@@ -511,6 +521,10 @@ private fun DockWindow(state: DockUiState, apps: TaskbarApps, artwork: ImageBitm
         visible = onScreen,
     ) {
         val hwnd = remember { Native.getComponentPointer(window)?.let(::HWND) }
+        DisposableEffect(hwnd) {
+            hover.dockWindowHandle = hwnd
+            onDispose { if (hover.dockWindowHandle == hwnd) hover.dockWindowHandle = null }
+        }
         // The bar never takes focus, except while the search field is in use: then it becomes an activatable
         // window just long enough to type, and goes back to "no-activate" as soon as focus moves elsewhere.
         LaunchedEffect(keyboard.granted, hwnd) {
