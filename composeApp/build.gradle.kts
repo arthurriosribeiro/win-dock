@@ -8,14 +8,16 @@ val releaseVersion = providers.gradleProperty("appVersion").get()
 require(Regex("[1-9][0-9]*\\.[0-9]+\\.[0-9]+").matches(releaseVersion)) { "appVersion must be MAJOR.MINOR.PATCH" }
 val versionParts = releaseVersion.split('.').map(String::toInt)
 require(versionParts[0] <= 255 && versionParts[1] <= 255 && versionParts[2] <= 65535) { "appVersion exceeds MSI version limits" }
+val updateRepository = "arthurriosribeiro/win-dock"
 val updateMetadata = layout.buildDirectory.dir("generated/updateResources")
 val generateUpdateMetadata = tasks.register("generateUpdateMetadata") {
     inputs.property("appVersion", releaseVersion)
+    inputs.property("repository", updateRepository)
     outputs.dir(updateMetadata)
     doLast {
         val output = outputs.files.singleFile.resolve("update.properties")
         output.parentFile.mkdirs()
-        output.writeText("version=${inputs.properties["appVersion"]}\nrepository=arthurriosprogramador/win-dock\n")
+        output.writeText("version=${inputs.properties["appVersion"]}\nrepository=${inputs.properties["repository"]}\n")
     }
 }
 

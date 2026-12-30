@@ -7,7 +7,7 @@ import java.security.MessageDigest
 import kotlin.test.*
 
 class UpdateServiceTest {
-    private val repository = "arthurriosprogramador/win-dock"
+    private val repository = "arthurriosribeiro/win-dock"
     private val digest = "a".repeat(64)
     private fun release(tag: String = "v1.1.0", sha: String = "sha256:$digest",
         url: String = "https://github.com/$repository/releases/download/$tag/WinDock.msi") = """
